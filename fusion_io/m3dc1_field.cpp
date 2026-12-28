@@ -81,13 +81,17 @@ int m3dc1_fio_field::load(const fio_option_list* opt)
   eqsub = (source->eqsubtract==1) && (ilin != FIO_PERTURBED_ONLY);
   use_f = (source->i3d==1 || source->icomplex==1);
 
+  // an axisymmetric equilibrium has no f term; a stellarator equilibrium (igeometry > 0) has one
+  int igeometry = 0;
+  source->file.read_parameter("igeometry", &igeometry);
+
   if(time==-1) {
     eqsub = false;   // equilibrium fields need not be added in
-    // an axisymmetric equilibrium has no f term; a stellarator equilibrium (igeometry > 0) keeps it
-    int igeometry = 0;
-    source->file.read_parameter("igeometry", &igeometry);
     if(igeometry == 0) use_f = false;
   }
+
+  // when the equilibrium is added to a perturbed time slice, its f term is added too
+  eq_f = eqsub && use_f && (igeometry > 0);
 
   if(linfac != 1.) {
     if(source->linear == 0) {
@@ -394,6 +398,10 @@ int m3dc1_vector_potential::load(const fio_option_list* opt)
   if(eqsub) {
     psi0 = source->file.load_field("psi", -1);
     if(!psi0) return 1;
+    if(eq_f) {
+      f0 = source->file.load_field("f", -1);
+      if(!f0) return 1;
+    }
   }
 
   if(extsub) {
@@ -447,6 +455,14 @@ int m3dc1_vector_potential::eval(const double* x, double* v, fio_hint s)
 
     if(source->itor==1) 
       v[2] -= source->bzero*source->rzero*log(r);
+
+    if(eq_f) {
+      if(!f0->eval(x[0], x[1]-phase, x[2], fget, val, (int*)s))
+        return FIO_OUT_OF_BOUNDS;
+
+      v[0] += r*val[m3dc1_field::OP_DZ];
+      v[2] -= r*val[m3dc1_field::OP_DR];
+    }
   }
 
   if(extsub) {
@@ -513,6 +529,18 @@ int m3dc1_vector_potential::eval_deriv(const double* x, double* v, fio_hint s)
     v[7] += val[m3dc1_field::OP_DZ]/x[0];
 
     v[2] -= source->bzero*source->rzero/x[0];
+
+    if(eq_f) {
+      if(!f0->eval(x[0], x[1]-phase, x[2], fget, val, (int*)s))
+        return FIO_OUT_OF_BOUNDS;
+
+      v[0] += (x[0]*val[m3dc1_field::OP_DRZ] + val[m3dc1_field::OP_DZ]);
+      v[2] -= (x[0]*val[m3dc1_field::OP_DRR] + val[m3dc1_field::OP_DR]);
+      v[3] += (x[0]*val[m3dc1_field::OP_DZP]);
+      v[5] -= (x[0]*val[m3dc1_field::OP_DRP]);
+      v[6] += (x[0]*val[m3dc1_field::OP_DZZ]);
+      v[8] -= (x[0]*val[m3dc1_field::OP_DRZ]);
+    }
   }
 
   if(extsub) {
@@ -574,6 +602,14 @@ int m3dc1_magnetic_field::load(const fio_option_list* opt)
     if(!psi0) return 1;
     i0 = source->file.load_field("I", -1);
     if(!i0) return 1;
+    if(eq_f) {
+      if(source->ifprime==0) {
+        f0 = source->file.load_field("f", -1);
+      } else {
+        f0 = source->file.load_field("fp", -1);
+      }
+      if(!f0) return 1;
+    }
   }
 
   if(extsub) {
@@ -648,6 +684,19 @@ int m3dc1_magnetic_field::eval(const double* x, double* v, fio_hint s)
     if(!i0->eval(x[0], x[1]-phase, x[2], gget, val, (int*)s))
       return FIO_OUT_OF_BOUNDS;
     v[1] += val[m3dc1_field::OP_1]/r;
+
+    if(eq_f) {
+      if(!f0->eval(x[0], x[1]-phase, x[2], fget, val, (int*)s))
+        return FIO_OUT_OF_BOUNDS;
+
+      if(source->ifprime==0) {
+        v[0] -= val[m3dc1_field::OP_DRP];
+        v[2] -= val[m3dc1_field::OP_DZP];
+      } else {
+        v[0] -= val[m3dc1_field::OP_DR];
+        v[2] -= val[m3dc1_field::OP_DZ];
+      }
+    }
   }
 
   if(extsub) {
@@ -772,6 +821,29 @@ int m3dc1_magnetic_field::eval_deriv(const double* x, double* v, fio_hint s)
       v[FIO_DR_PHI] -= val[m3dc1_field::OP_1]/(r*r);
     v[FIO_DPHI_PHI] += val[m3dc1_field::OP_DP]/r;
     v[FIO_DZ_PHI  ] += val[m3dc1_field::OP_DZ]/r;
+
+    if(eq_f) {
+      if(!f0->eval(x[0], x[1]-phase, x[2], fget, val, (int*)s))
+        return FIO_OUT_OF_BOUNDS;
+
+      if(source->ifprime==0) {
+        v[FIO_DR_R  ] -= val[m3dc1_field::OP_DRRP];
+        v[FIO_DPHI_R] -= val[m3dc1_field::OP_DRPP];
+        v[FIO_DZ_R  ] -= val[m3dc1_field::OP_DRZP];
+
+        v[FIO_DR_Z  ] -= val[m3dc1_field::OP_DRZP];
+        v[FIO_DPHI_Z] -= val[m3dc1_field::OP_DZPP];
+        v[FIO_DZ_Z  ] -= val[m3dc1_field::OP_DZZP];
+      } else {
+        v[FIO_DR_R  ] -= val[m3dc1_field::OP_DRR];
+        v[FIO_DPHI_R] -= val[m3dc1_field::OP_DRP];
+        v[FIO_DZ_R  ] -= val[m3dc1_field::OP_DRZ];
+
+        v[FIO_DR_Z  ] -= val[m3dc1_field::OP_DRZ];
+        v[FIO_DPHI_Z] -= val[m3dc1_field::OP_DZP];
+        v[FIO_DZ_Z  ] -= val[m3dc1_field::OP_DZZ];
+      }
+    }
   }
 
   if(extsub) {
@@ -864,6 +936,14 @@ int m3dc1_current_density::load(const fio_option_list* opt)
     if(!psi0) return 1;
     i0 = source->file.load_field("I", -1);
     if(!i0) return 1;
+    if(eq_f) {
+      if(source->ifprime==0) {
+        f0 = source->file.load_field("f", -1);
+      } else {
+        f0 = source->file.load_field("fp", -1);
+      }
+      if(!f0) return 1;
+    }
   }
 
   if(extsub) {
@@ -944,6 +1024,19 @@ int m3dc1_current_density::eval(const double* x, double* v, fio_hint s)
       return FIO_OUT_OF_BOUNDS;
     v[0] -= val[m3dc1_field::OP_DZ]/r;
     v[2] += val[m3dc1_field::OP_DR]/r;
+
+    if(eq_f) {
+      if(!f0->eval(x[0], x[1]-phase, x[2], fget, val, (int*)s))
+        return FIO_OUT_OF_BOUNDS;
+
+      if(source->ifprime==0) {
+        v[0] -= val[m3dc1_field::OP_DZPP]/r;
+        v[2] += val[m3dc1_field::OP_DRPP]/r;
+      } else {
+        v[0] -= val[m3dc1_field::OP_DZP]/r;
+        v[2] += val[m3dc1_field::OP_DRP]/r;
+      }
+    }
   }
 
   if(extsub) {

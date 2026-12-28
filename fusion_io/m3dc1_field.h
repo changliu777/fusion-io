@@ -30,6 +30,7 @@ class m3dc1_fio_field : public fio_field {
   int time;
   double linfac, phase;
   bool eqsub, extsub, use_f;
+  bool eq_f;   // the equilibrium has an f term that is added with the other equilibrium fields
   m3dc1_source* source;
  public:
   bool equilibrium_only;
