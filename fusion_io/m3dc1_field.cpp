@@ -83,7 +83,10 @@ int m3dc1_fio_field::load(const fio_option_list* opt)
 
   if(time==-1) {
     eqsub = false;   // equilibrium fields need not be added in
-    use_f = false;   // equilibrium is assumed axisymmetric
+    // an axisymmetric equilibrium has no f term; a stellarator equilibrium (igeometry > 0) keeps it
+    int igeometry = 0;
+    source->file.read_parameter("igeometry", &igeometry);
+    if(igeometry == 0) use_f = false;
   }
 
   if(linfac != 1.) {
