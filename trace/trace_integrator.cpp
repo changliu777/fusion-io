@@ -26,6 +26,9 @@ trace_integrator::trace_integrator()
   plane = 0.;
   nplanes = 1;
   tpts = 1;
+  winding_q = false;
+  axis_phi0 = 0.;
+  axis_dphi = 1.;
 }
 
 bool trace_integrator::integrate_adaptive(int transits, int steps_per_transit, integrator_data* data)
@@ -39,6 +42,23 @@ bool trace_integrator::integrate_adaptive(int transits, int steps_per_transit, i
     double phi_start = Phi;
     double next_puncture = plane;
 
+    if (data) {
+        data->toroidal_transits = 0;
+        data->poloidal_transits = 0;
+        data->q = 0;
+        data->distance = 0.;
+    }
+
+    // winding angle about the magnetic axis
+    const double phi_begin = Phi;
+    const double phi_total = (double)transits * std::abs(period);
+    double wind = 0., wind_w = 0., phi_w = 0., last_theta = 0.;
+    if (winding_q) {
+        double Ra, Za;
+        axis(Phi, &Ra, &Za);
+        last_theta = std::atan2(Z - Za, R - Ra);
+    }
+
     while (transits_count < transits) {
         double dist_to_plane = next_puncture - Phi;
         bool landing_on_plane = false;
@@ -50,9 +70,33 @@ bool trace_integrator::integrate_adaptive(int transits, int steps_per_transit, i
             landing_on_plane = true;
         }
 
-        if (!step_rk54(h_actual, tol)) return false;
+        const double phi_before = Phi;
+        if (!step_rk54(h_actual, tol)) {
+            if (data && winding_q && wind != 0.)
+                data->q = std::abs(2.*M_PI*(Phi - phi_begin)/(period*wind));
+            return false;
+        }
+
+        if (winding_q) {
+            double Ra, Za;
+            axis(Phi, &Ra, &Za);
+            double theta = std::atan2(Z - Za, R - Ra);
+            double dtheta = theta - last_theta;
+            if (dtheta > M_PI) dtheta -= 2.*M_PI;
+            else if (dtheta < -M_PI) dtheta += 2.*M_PI;
+            last_theta = theta;
+
+            // smooth weight that suppresses the end effects of a finite line
+            double t = std::abs(0.5*(Phi + phi_before) - phi_begin)/phi_total;
+            double w = (t > 0. && t < 1.) ? std::exp(-1./(t*(1. - t))) : 0.;
+            wind += dtheta;
+            wind_w += w*dtheta;
+            phi_w += w*(Phi - phi_before);
+            if (data) data->poloidal_transits = (int)(std::abs(wind)/(2.*M_PI));
+        }
 
         if (landing_on_plane) {
+            if (winding_q) axis(next_puncture, &R0_mag, &Z0_mag);
             save_puncture(next_puncture, R, Z, Z0_mag, R0_mag);
             next_puncture += (reverse ? -period : period) / (double)nplanes;
             
@@ -65,6 +109,10 @@ bool trace_integrator::integrate_adaptive(int transits, int steps_per_transit, i
             h = h_actual; // Update suggested h for next adaptive step
         }
     }
+
+    if (data && winding_q)
+        data->q = (wind_w != 0.) ? std::abs(2.*M_PI*phi_w/(period*wind_w)) : 0.;
+
     return true;
 }
 
@@ -212,6 +260,138 @@ bool trace_integrator::center(double* R0, double* Z0) const
 }
 
 
+// Follow the field line from (*r, phi0, *z) over one period with n RK4 steps.
+// If r_sum and z_sum are given, the position before each step is added to them.
+bool trace_integrator::period_map(const double phi0, const int n,
+				  double* r, double* z,
+				  double* r_sum, double* z_sum)
+{
+  double dphi = (reverse ? -period : period)/(double)n;
+
+  R = *r;
+  Phi = phi0;
+  Z = *z;
+  for(int k=0; k<n; k++) {
+    if(r_sum) r_sum[k] += R;
+    if(z_sum) z_sum[k] += Z;
+    if(!step_rk4(dphi)) return false;
+  }
+  *r = R;
+  *z = Z;
+
+  return true;
+}
+
+// Find the magnetic axis as the closed field line near (r0, phi0, z0), and
+// tabulate it over one period.  The axis is the fixed point of the map of one
+// period, found by Newton iteration; the fixed point has to be elliptic
+// (field lines rotate about it), which excludes X-points and the points of a
+// surface with integer q.  If the iteration fails and average_fallback is
+// set, the axis is estimated from the average position of the field line
+// through (r0, phi0, z0).
+bool trace_integrator::find_axis(const double r0, const double phi0,
+				 const double z0, const int steps_per_transit,
+				 const bool average_fallback)
+{
+  const int n = steps_per_transit;
+  const double tol = 1e-10*fabs(r0) + 1e-14;
+  const double d = 1e-4*fabs(r0) + 1e-8;       // finite difference step
+  const double max_shift = 0.2*fabs(r0);       // largest accepted distance from the seed
+  double r = r0, z = z0;
+  bool found = false;
+
+  for(int it=0; it<40; it++) {
+    double pr = r, pz = z;
+    if(!period_map(phi0, n, &pr, &pz)) break;
+    double fr = pr - r, fz = pz - z;
+
+    double ar = r + d, az = z;
+    double br = r, bz = z + d;
+    if(!period_map(phi0, n, &ar, &az)) break;
+    if(!period_map(phi0, n, &br, &bz)) break;
+
+    // Jacobian of (map - identity).  Its determinant is 2 - trace(Jacobian of
+    // the map) = 2 - 2 cos(rotation angle) at an elliptic fixed point, zero
+    // on a surface with integer q, and negative at an X-point.
+    double j11 = (ar - pr)/d - 1., j12 = (br - pr)/d;
+    double j21 = (az - pz)/d,      j22 = (bz - pz)/d - 1.;
+    double det = j11*j22 - j12*j21;
+
+    if(sqrt(fr*fr + fz*fz) < tol) {
+      found = (det > 1e-6 && det < 4.5);
+      break;
+    }
+    if(fabs(det) < 1e-10) break;
+
+    double sr = -( j22*fr - j12*fz)/det;
+    double sz = -(-j21*fr + j11*fz)/det;
+    double s = sqrt(sr*sr + sz*sz);
+    if(s > 0.25*max_shift) { sr *= 0.25*max_shift/s; sz *= 0.25*max_shift/s; }
+    r += sr;
+    z += sz;
+    if(sqrt((r-r0)*(r-r0) + (z-z0)*(z-z0)) > max_shift) break;
+  }
+
+  axis_R.assign(n, 0.);
+  axis_Z.assign(n, 0.);
+  axis_phi0 = phi0;
+  axis_dphi = (reverse ? -period : period)/(double)n;
+
+  if(found) {
+    double pr = r, pz = z;
+    if(!period_map(phi0, n, &pr, &pz, &axis_R[0], &axis_Z[0])) found = false;
+  }
+
+  if(!found && average_fallback) {
+    // average position of the line through the seed point
+    const int m = 20;
+    axis_R.assign(n, 0.);
+    axis_Z.assign(n, 0.);
+    r = r0;
+    z = z0;
+    found = true;
+    for(int k=0; k<m; k++) {
+      if(!period_map(phi0, n, &r, &z, &axis_R[0], &axis_Z[0])) {
+	found = false;
+	break;
+      }
+    }
+    for(int k=0; k<n; k++) {
+      axis_R[k] /= (double)m;
+      axis_Z[k] /= (double)m;
+    }
+  }
+
+  if(!found) {
+    axis_R.clear();
+    axis_Z.clear();
+  }
+
+  return found;
+}
+
+// Position of the magnetic axis at toroidal angle phi (periodic, linear
+// interpolation of the table made by find_axis)
+void trace_integrator::axis(const double phi, double* r, double* z) const
+{
+  const int n = axis_R.size();
+  if(n == 0) {
+    center(r, z);
+    return;
+  }
+
+  double x = (phi - axis_phi0)/axis_dphi;
+  x -= floor(x/(double)n)*(double)n;
+  int k = (int)x;
+  double f = x - (double)k;
+  if(k >= n) { k = 0; f = 0.; }
+  int k1 = (k + 1) % n;
+
+  *r = axis_R[k]*(1. - f) + axis_R[k1]*f;
+  *z = axis_Z[k]*(1. - f) + axis_Z[k1]*f;
+}
+
+
 bool trace_integrator::get_surface(const double r0, const double phi0, 
 				   const double z0, const double ds, 
 				   double** r, double** z, int* n)
@@ -249,6 +429,14 @@ bool trace_integrator::integrate(int transits, int steps_per_transit,
   center(&R0,&Z0);
 
   dphi = pd/(double)steps_per_transit;
+
+  // winding angle about the magnetic axis
+  double wind = 0., wind_w = 0., wsum = 0., last_theta = 0.;
+  if(data && winding_q) {
+    double Ra, Za;
+    axis(Phi, &Ra, &Za);
+    last_theta = atan2(Z - Za, R - Ra);
+  }
 
   for(i=0; i<steps; i++) {
 
@@ -303,7 +491,11 @@ bool trace_integrator::integrate(int transits, int steps_per_transit,
     //    result = step_rk3(dphi);
     //result = (i < 4) ? step_rk4(dphi) : step_predcorr(dphi);
 
-    if(!result) return false;
+    if(!result) {
+      if(data && winding_q && wind != 0.)
+	data->q = fabs(2.*M_PI*dphi*(double)i/(pd*wind));
+      return false;
+    }
 
     if(data) {
       if(toroidal) {
@@ -323,23 +515,43 @@ bool trace_integrator::integrate(int transits, int steps_per_transit,
 	data->toroidal_transits++;
       }
 
-      // count poloidal transits
-      ptrans = false;
-      if     (last_Z < Z0 && Z >= Z0) ptrans = true;
-      else if(last_Z > Z0 && Z <= Z0) ptrans = true;
-      if(ptrans) {
-	if(add) {
-	  data->poloidal_transits++;
-	  data->q = (double)data->toroidal_transits/
-	    (double)data->poloidal_transits;
-	  avg_steps_per_pol_transit = 
-	    (double)(avg_steps_per_pol_transit * (data->poloidal_transits - 1.)
-	     + steps_since_pol_transit) / (double)(data->poloidal_transits);
-	  steps_since_pol_transit = 0;
-	}
-	add = !add;
+      if(winding_q) {
+	// accumulate the poloidal angle about the magnetic axis at this
+	// toroidal angle
+	double Ra, Za;
+	axis(Phi, &Ra, &Za);
+	double theta = atan2(Z - Za, R - Ra);
+	double dtheta = theta - last_theta;
+	if(dtheta > M_PI) dtheta -= 2.*M_PI;
+	else if(dtheta < -M_PI) dtheta += 2.*M_PI;
+	last_theta = theta;
+
+	// smooth weight that suppresses the end effects of a finite line
+	double t = ((double)i + 0.5)/(double)steps;
+	double w = exp(-1./(t*(1.-t)));
+	wind += dtheta;
+	wind_w += w*dtheta;
+	wsum += w;
+	data->poloidal_transits = (int)(fabs(wind)/(2.*M_PI));
       } else {
-	steps_since_pol_transit++;
+	// count poloidal transits
+	ptrans = false;
+	if     (last_Z < Z0 && Z >= Z0) ptrans = true;
+	else if(last_Z > Z0 && Z <= Z0) ptrans = true;
+	if(ptrans) {
+	  if(add) {
+	    data->poloidal_transits++;
+	    data->q = (double)data->toroidal_transits/
+	      (double)data->poloidal_transits;
+	    avg_steps_per_pol_transit =
+	      (double)(avg_steps_per_pol_transit * (data->poloidal_transits - 1.)
+		       + steps_since_pol_transit) / (double)(data->poloidal_transits);
+	    steps_since_pol_transit = 0;
+	  }
+	  add = !add;
+	} else {
+	  steps_since_pol_transit++;
+	}
       }
     }
     if(plot) {
@@ -347,7 +559,9 @@ bool trace_integrator::integrate(int transits, int steps_per_transit,
 
       double R_plot = R*f + last_R*(1.-f);
       double Z_plot = Z*f + last_Z*(1.-f);
-      double theta_plot = atan2(Z_plot - Z0, R_plot - R0)*180./M_PI;
+      double R_c = R0, Z_c = Z0;
+      if(winding_q) axis(pl, &R_c, &Z_c);
+      double theta_plot = atan2(Z_plot - Z_c, R_plot - R_c)*180./M_PI;
       double psi_plot;
       if(!eval_psi(R_plot, plane, Z_plot, &psi_plot))
 	psi_plot = 0;
@@ -371,9 +585,14 @@ bool trace_integrator::integrate(int transits, int steps_per_transit,
   }
 
   if(data) {
-    double denom = data->poloidal_transits 
-      + (double)steps_since_pol_transit/avg_steps_per_pol_transit;
-    data->q = (double)data->toroidal_transits/denom;
+    if(winding_q) {
+      // q = toroidal transits per poloidal turn of the winding angle
+      data->q = (wind_w != 0.) ? fabs(2.*M_PI*dphi*wsum/(pd*wind_w)) : 0.;
+    } else {
+      double denom = data->poloidal_transits
+	+ (double)steps_since_pol_transit/avg_steps_per_pol_transit;
+      data->q = (double)data->toroidal_transits/denom;
+    }
   }
     
   return true;

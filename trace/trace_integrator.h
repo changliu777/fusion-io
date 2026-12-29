@@ -5,6 +5,7 @@
 
 #include <fstream>
 #include <deque>
+#include <vector>
 
 //#include "trace_source.h"
 //#include "interpolation_source.h"
@@ -60,6 +61,13 @@ class trace_integrator {
   int nplanes;
   int tpts;
 
+  // q from the winding angle of the field line about the magnetic axis.
+  // Used for stellarators, where the axis moves with the toroidal angle and
+  // crossings of Z = Z0 do not count poloidal transits.
+  bool winding_q;
+  double axis_phi0, axis_dphi;         // toroidal angle of the first axis point, and spacing
+  std::vector<double> axis_R, axis_Z;  // magnetic axis over one period
+
   struct integrator_data {
     int toroidal_transits;
     int poloidal_transits;
@@ -79,6 +87,11 @@ class trace_integrator {
   bool eval_psi(const double r, const double phi, const double z, 
 	    double* psi);
   bool center(double* r0, double* z0) const;
+  bool find_axis(const double r0, const double phi0, const double z0,
+		 const int steps_per_transit, const bool average_fallback);
+  bool period_map(const double phi0, const int n, double* r, double* z,
+		  double* r_sum=0, double* z_sum=0);
+  void axis(const double phi, double* r, double* z) const;
   bool get_surface(const double r0, const double phi0, const double z0,
 		   const double ds, double** r, double** z, int* n);
 

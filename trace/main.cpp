@@ -36,6 +36,11 @@ int nplanes = 1;
 bool R0_set = false;
 bool Z0_set = false;
 
+// method for q: -1 = automatic (winding angle for stellarators, Z-crossings
+// otherwise), 0 = Z-crossings, 1 = winding angle
+int qwind = -1;
+bool stellarator = false;
+
 void print_help();
 void print_parameters();
 bool process_command_line(int argc, char* argv[]);
@@ -109,6 +114,35 @@ int main(int argc, char* argv[])
   if(dR0==0.) dR0 = dR;
 
   print_parameters();
+
+  // With qwind = 1, q is calculated from the winding angle of the field line
+  // about the magnetic axis, which is found by following the field near
+  // (R0, Z0).  This is the default for a stellarator, where the axis moves
+  // with the toroidal angle and crossings of Z = Z0 do not count poloidal
+  // transits.
+  tracer.winding_q = (qwind == -1) ? stellarator : (qwind == 1);
+  if(tracer.winding_q) {
+    if(tracer.find_axis(R0, Phi0, Z0, steps_per_transit, stellarator)) {
+      tracer.axis(Phi0, &R_axis, &Z_axis);
+      if(rank==0)
+	std::cerr << "q is calculated from the winding angle about the axis.\n"
+		  << "Magnetic axis at phi = " << Phi0*180./M_PI << " deg is at ( "
+		  << R_axis << ", " << Z_axis << ")" << std::endl;
+    } else if(stellarator) {
+      tracer.winding_q = false;
+      if(rank==0)
+	std::cerr << "Warning: could not find the magnetic axis near ( "
+		  << R0 << ", " << Z0 << ").  q is calculated from crossings of Z = Z0."
+		  << std::endl;
+    } else {
+      // the axis given by the source is used
+      if(rank==0)
+	std::cerr << "Warning: could not find the magnetic axis near ( "
+		  << R0 << ", " << Z0 << ").\n"
+		  << "q is calculated from the winding angle about ( "
+		  << R_axis << ", " << Z_axis << ")" << std::endl;
+    }
+  }
 
   std::fstream plotfile;
   char outfile[256];
@@ -372,13 +406,13 @@ void delete_sources()
 bool process_command_line(int argc, char* argv[])
 {
   const int max_args = 4;
-  const int num_opts = 22;
+  const int num_opts = 23;
   std::string arg_list[num_opts] = 
     { "-gpec", "-geqdsk", "-m3dc1", "-diiid-i",
       "-dR", "-dZ", "-dR0", "-dZ0","-R0","-Z0",
       "-ds", "-p", "-t", "-s", "-a",
       "-pout", "-qout", "-phi0", "-n", 
-      "-reverse", "-tavg", "-adaptive" };
+      "-reverse", "-tavg", "-adaptive", "-qwind" };
   std::string opt = "";
   std::string arg[max_args];
   int args = 0;
@@ -483,6 +517,12 @@ bool create_source(const int type, const int argc, const std::string argv[])
     src.source->get_field_options(&fopt);
     fopt.set_option(FIO_PART, FIO_PERTURBED_ONLY);
     if(argc<2) fopt.set_option(FIO_TIMESLICE,-1);  // default to timeslice=-1
+    {
+      // stellarator geometry (igeometry > 0)
+      int igeometry = 0;
+      ((m3dc1_source*)src.source)->file.read_parameter("igeometry", &igeometry);
+      if(igeometry > 0) stellarator = true;
+    }
     break;
 
   case(FIO_GEQDSK_SOURCE):
@@ -664,6 +704,9 @@ bool process_line(const std::string& opt, const int argc, const std::string argv
   } else if(opt=="-qout") {
     if(argc==1) qout = (atoi(argv[0].c_str()) == 1);
     else argc_err = true;
+  } else if(opt=="-qwind") {
+    if(argc==1) qwind = atoi(argv[0].c_str());
+    else argc_err = true;
   } else if(opt=="-reverse") {
     if(argc==0) reverse = true;
     else argc_err = true;
@@ -699,6 +742,11 @@ void print_help()
     << " <steps>   Integration steps per toroidal transit (default = 100)\n"
     << " <pplot>   If 1, Generate poincare plot data (default = 1)\n"
     << " <qplot>   If 1, Generate q-profile data (default = 1)\n"
+    << " -qwind <0/1> Method for q, for tokamaks and stellarators.\n"
+    << "           1: winding angle of the field line about the magnetic axis; the\n"
+    << "              axis is found as the closed field line near (R0, Z0).\n"
+    << "           0: crossings of Z = Z0 (axis given by the source).\n"
+    << "           Default: 1 for M3D-C1 stellarator files, 0 otherwise.\n"
     << " <trans>   Toroidal transits per seed point (default = 100)\n"
     << " <tavg>    Number of toroidal planes for toroidal averaging (default = 1)\n"
     << " <nplanes> Number of toroidal planes for output (default = 1)\n"
